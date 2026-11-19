@@ -2038,3 +2038,6 @@ def test_deepseek_v4_declares_ragged_verification_for_the_embedded_draft(tmp_pat
     assert DeepseekV4ForCausalLM.supports_ragged_verification(embedded)
     assert not DeepseekV4ForCausalLM.supports_ragged_verification(standalone)
     assert not DeepseekV4ForCausalLM.supports_ragged_verification(ModelConfig())
+    # MTP layers always live in the target checkpoint.
+    mtp = ModelConfig(spec_config=MTPDecodingConfig(max_draft_len=3))
+    assert DeepseekV4ForCausalLM.supports_ragged_verification(mtp)

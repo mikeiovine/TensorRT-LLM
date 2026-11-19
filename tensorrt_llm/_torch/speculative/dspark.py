@@ -39,6 +39,7 @@ from ..distributed import AllReduceStrategy
 from ..modules.linear import Linear, TensorParallelMode
 from ..modules.multi_stream_utils import do_multi_stream, private_stream
 from ..pyexecutor.llm_request import ATTENTION_DP_DUMMY_REQUEST_ID
+from .acceptance_estimator import OnlineAcceptanceEstimator
 from .dflash import DFlashWorker, VocabParallelDraftTokens, dflash_draft_slot_ids
 from .dspark_schedule import NEUTRAL_CONFIDENCE_LOGIT
 from .interface import (
@@ -467,6 +468,14 @@ class DSparkConfidenceMixin:
     position -> row).
     """
 
+    # Whether this worker's draft pass feeds the online acceptance estimator.
+    # A checkpoint without confidence-head weights is then scored by it;
+    # otherwise such a checkpoint verifies the full block.
+    _estimates_acceptance_online = False
+    # Confidence source of a checkpoint without confidence-head weights, built
+    # with the verify planner; None when the trained head scores the block.
+    _acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None
+
     def _init_confidence_state(self) -> None:
         # ``return_confidence`` is read once here (never per step) so the
         # captured draft graph cannot diverge. ``_confidence_logits`` is the
@@ -530,6 +539,9 @@ class DSparkConfidenceMixin:
         """Make ``slot`` neutral: a recycled slot still holds the previous occupant's scores."""
         if self._confidence_logits is not None:
             self._confidence_logits[slot].fill_(_NEUTRAL_CONFIDENCE_LOGIT)
+        if self._acceptance_estimator is not None:
+            # The previous occupant's last block was never verified.
+            self._acceptance_estimator.clear_row(slot)
 
     def _snapshot_confidence(self) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
         """Copy of the confidence state, so a warmup forward's scores never reach the planner."""
@@ -574,6 +586,15 @@ class DSparkConfidenceMixin:
         if self._draft_seq_cuda is not None:
             self._draft_seq_cuda.fill_(self._draft_seq_host)
         return prev
+
+    def advance_acceptance_estimator(self) -> None:
+        """Let the online acceptance estimator, if any, count one decode step.
+
+        Same call contract as :meth:`bump_draft_seq`: once per step from the
+        executor's host path, before the step's forward is enqueued.
+        """
+        if self._acceptance_estimator is not None:
+            self._acceptance_estimator.advance()
 
     def confidence_row_for(self, req_id: int) -> int:
         """Buffer row holding ``req_id``'s confidence, host-side.
@@ -623,24 +644,35 @@ class DSparkConfidenceMixin:
 
         cfg = DSparkScheduleConfig(block_size=block_size, min_verify_len=1)
 
-        # Calibration lives on the draft's confidence head; fall back to a plain
-        # sigmoid when the head is absent (no confidence to calibrate anyway).
+        # Calibration lives on the draft's confidence head. Without a head the
+        # online acceptance estimator writes the confidence logits, which are
+        # calibrated by its own fit and take a plain sigmoid.
         head = resolve_confidence_head(draft_model)
-        if head is None:
-            logger.warning(
-                "DSpark confidence scheduling is enabled, but the checkpoint has no "
-                "confidence-head weights; every step verifies the full draft block."
-            )
         apply_calibration = head.apply_sts if head is not None else None
         calibration_path = self.spec_config.confidence_calibration_path
         if calibration_path and head is None:
-            # Refuse rather than degrade: a configured calibration that cannot
-            # be attached is a wiring bug, never a preference.
+            # Refuse rather than ignore: the temperatures calibrate a trained
+            # head and have no meaning for the estimator.
             raise ValueError(
                 f"confidence_calibration_path is set but no confidence head was found "
-                f"on {type(draft_model).__name__}; calibration cannot be "
-                f"applied, so the planner would schedule on raw sigmoid "
-                f"survivals. This is a model-wiring bug, not a config choice."
+                f"on {type(draft_model).__name__}; the temperatures calibrate a "
+                f"trained confidence head, and without one the online acceptance "
+                f"estimator calibrates itself. Unset confidence_calibration_path."
+            )
+        if head is None and self._estimates_acceptance_online:
+            self._acceptance_estimator = OnlineAcceptanceEstimator(
+                num_rows=self._confidence_logits.shape[0],
+                num_positions=block_size,
+                device=self._confidence_logits.device,
+            )
+            logger.info(
+                "DSpark confidence scheduling: the checkpoint has no confidence-head "
+                "weights; per-position acceptance is estimated online from the draft logits."
+            )
+        elif head is None:
+            logger.warning(
+                "DSpark confidence scheduling is enabled, but the checkpoint has no "
+                "confidence-head weights; every step verifies the full draft block."
             )
         if calibration_path and head is not None:
             # Accepts either key spelling ("sts_temperatures" here,
@@ -712,6 +744,8 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
     # derived weights cache_derived_state builds (set_draft_model).
     _forks_backfill = True
     _draft_model_ref: Optional[weakref.ref] = None
+    # _draft_gen_block_batched grades and scores each block.
+    _estimates_acceptance_online = True
 
     def __init__(
         self,
@@ -1523,6 +1557,19 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
             )
             bonus_x = projected[:, K]
 
+        estimator = self._acceptance_estimator
+        if estimator is not None:
+            # Grade the block these requests just verified, before this step's
+            # scores replace its features. A ragged window counts the anchor
+            # token; a uniform step scores every draft.
+            verify_lens = spec_metadata.verify_lens
+            estimator.observe(
+                slots,
+                num_accepted_tokens[num_contexts:batch_size] - 1,
+                spec_metadata.runtime_draft_len if verify_lens is None else verify_lens - 1,
+                slots != self._scratch_slot,
+            )
+
         # Keep the full padded generation batch and all window updates in either
         # path. Token reuse bypasses only corrected-logit collection and sampling.
         draft_output = draft_model.forward_batched(
@@ -1534,11 +1581,14 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
             valid_len=valid_len,
             temperature=0.0,
             return_confidence=self.return_confidence,
-            return_logits=not return_tokens,
+            return_logits=not return_tokens or estimator is not None,
             all_rank_num_tokens=all_rank_num_tokens,
             main_x=bonus_x,
         )
         confidence = draft_output[1]
+        if estimator is not None:
+            # The block is drafted greedily, so its logits need no temperature.
+            confidence = estimator.predict(draft_output[2], slots)
         if confidence is not None:
             self._store_confidence(slots, confidence)
         return draft_output[0].to(torch.int32) if return_tokens else draft_output[2]
@@ -1553,16 +1603,20 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
             # The confidence buffer is persistent state too; warmup scores
             # must not reach the verification planner.
             self._snapshot_confidence(),
+            # Warmup verdicts and scores must not reach the acceptance fit.
+            None if self._acceptance_estimator is None else self._acceptance_estimator.snapshot(),
         )
 
     def _restore_persistent_state(self, saved: tuple) -> None:
-        ctx_len, valid_len, position_initialized, windows, confidence = saved
+        ctx_len, valid_len, position_initialized, windows, confidence, estimator = saved
         self._ctx_len.copy_(ctx_len)
         self._valid_len.copy_(valid_len)
         self._position_initialized.copy_(position_initialized)
         if windows is not None:
             self._kv_windows.copy_(windows)
         self._restore_confidence(confidence)
+        if estimator is not None:
+            self._acceptance_estimator.restore(estimator)
 
     @staticmethod
     def _all_rank_draft_tokens(
@@ -1725,6 +1779,10 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
             )
         elif max(spec_metadata.all_rank_num_gens) > 0:
             draft_model.run_moe_lockstep_noop(all_rank_draft_tokens, logits.device)
+
+        if self._acceptance_estimator is not None and num_gens > 0:
+            # No block is proposed from this step, so none is verified next step.
+            self._acceptance_estimator.discard(self._batch_to_slot[num_contexts:batch_size])
 
         if saved_state is not None:
             self._restore_persistent_state(saved_state)

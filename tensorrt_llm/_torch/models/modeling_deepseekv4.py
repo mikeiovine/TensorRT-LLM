@@ -3725,8 +3725,14 @@ class DeepseekV4ForCausalLM(SpecDecOneEngineForCausalLM[DeepseekV4Model, Pretrai
 
     @classmethod
     def supports_ragged_verification(cls, model_config: ModelConfig[PretrainedConfig]) -> bool:
-        """Validated with the DSpark draft embedded in the target checkpoint."""
-        return bool(getattr(model_config.spec_config, "draft_is_embedded_in_target", False))
+        """Validated with a draft that lives in the target checkpoint: the
+        embedded DSpark draft or the MTP layer."""
+        spec_config = model_config.spec_config
+        if spec_config is None:
+            return False
+        if spec_config.spec_dec_mode.is_mtp_one_model():
+            return True
+        return bool(getattr(spec_config, "draft_is_embedded_in_target", False))
 
     @property
     def runtime_hooks(self) -> RuntimeHooks:

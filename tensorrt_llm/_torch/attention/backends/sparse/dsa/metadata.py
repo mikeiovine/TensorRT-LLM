@@ -1818,6 +1818,22 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             self.dsl_atom = self.gen_token_stride
             self.dsl_kernel_atoms = 1
 
+    def suspend_ragged_verification(self) -> tuple:
+        """Leave the per-request layout for passes that submit one token per request.
+
+        A one-model drafter runs its first pass over the verified windows and
+        every later pass over one token per request. Returns the state for
+        :meth:`resume_ragged_verification`.
+        """
+        saved = (self.ragged_verify_lens, self.use_expanded_buffers_for_mtp)
+        self.ragged_verify_lens = None
+        # The expanded buffers hold the rows of the verified windows.
+        self.use_expanded_buffers_for_mtp = False
+        return saved
+
+    def resume_ragged_verification(self, saved: tuple) -> None:
+        self.ragged_verify_lens, self.use_expanded_buffers_for_mtp = saved
+
     def apply_device_ragged_layout(
         self,
         verify_lens: torch.Tensor,

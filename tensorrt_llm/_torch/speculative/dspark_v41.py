@@ -32,6 +32,9 @@ class DSparkCopySite(device_copy.CopySiteEnum):
 class DSv41DSparkWorker(DSv4DSparkWorker):
     """Seed and consume embedded draft KV owned by the CSA2 cache manager."""
 
+    # This worker's _draft_gen_block_batched does not feed the estimator.
+    _estimates_acceptance_online = False
+
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._context_kv_only = False
