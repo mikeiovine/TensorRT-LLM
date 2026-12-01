@@ -50,10 +50,14 @@ from tensorrt_llm._torch.speculative import (
     prepare_attn_metadata_for_draft_replay,
     restore_attn_metadata_after_draft_replay,
 )
-from tensorrt_llm._torch.speculative.utils import get_static_draft_len
+from tensorrt_llm._torch.speculative.utils import draft_len_override_blockers, get_static_draft_len
 from tensorrt_llm._torch.utils import get_per_request_prefill_cuda_graph_flag
 from tensorrt_llm.inputs.multimodal import _has_mm_payload_keys
-from tensorrt_llm.llmapi.llm_args import BaseSparseAttentionConfig, PrefillCudaGraphBackend
+from tensorrt_llm.llmapi.llm_args import (
+    BaseSparseAttentionConfig,
+    DecodingBaseConfig,
+    PrefillCudaGraphBackend,
+)
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
@@ -83,6 +87,41 @@ _BREAK_GRAPH_NUM_CONTEXTS = (1, 2)
 def _skip_warmup_pass_requested() -> bool:
     """Whether TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS=1 asks to capture without the warmup-only pass."""
     return os.environ.get("TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS", "0") == "1"
+
+
+EXTRA_DRAFT_LENS_ENV = "TLLM_CUDA_GRAPH_EXTRA_DRAFT_LENS"
+
+
+def extra_capture_draft_lens(spec_config: DecodingBaseConfig | None) -> list[int]:
+    """Draft lengths below the configured one that also get decode graphs.
+
+    ``TLLM_CUDA_GRAPH_EXTRA_DRAFT_LENS`` lists them, comma separated, so that
+    ``PyExecutor.set_draft_len_override`` can switch between them on a running
+    engine. Every listed length is captured at every graph batch size.
+
+    Raises:
+        ValueError: The value is malformed, or this speculative decoding
+            configuration cannot decode with a listed length.
+    """
+    value = os.environ.get(EXTRA_DRAFT_LENS_ENV, "").strip()
+    if not value:
+        return []
+    entries = [entry.strip() for entry in value.split(",")]
+    if not all(entry.isascii() and entry.isdecimal() for entry in entries):
+        raise ValueError(
+            f"{EXTRA_DRAFT_LENS_ENV} expects comma-separated draft lengths; got {value!r}"
+        )
+    blockers = draft_len_override_blockers(spec_config)
+    if blockers:
+        raise ValueError(f"{EXTRA_DRAFT_LENS_ENV} cannot be used: " + "; ".join(blockers))
+    static_draft_len = get_static_draft_len(spec_config)
+    draft_lens = sorted({int(entry) for entry in entries} - {static_draft_len})
+    if draft_lens and draft_lens[-1] > static_draft_len:
+        raise ValueError(
+            f"{EXTRA_DRAFT_LENS_ENV}={value!r} exceeds the configured draft length "
+            f"{static_draft_len}"
+        )
+    return draft_lens
 
 
 def _make_single_token_context_graph_batch(
@@ -367,6 +406,11 @@ class DecoderCudaGraphs:
             peft_cache_data_type=peft_cache_data_type,
             use_lora_graph=use_lora_graph,
         )
+        if (
+            padded_requests.num_context_requests == 0
+            and padded_requests.num_generation_requests > 0
+        ):
+            self.cuda_graph_runner.record_generation_step(replayed=key is not None)
         return GraphSelection(key, graph_attn_metadata, graph_spec_metadata, use_lora_graph)
 
     def attention_dp_execution_batch(
@@ -916,6 +960,11 @@ class DecoderCudaGraphs:
         )
         if should_capture_no_spec:
             draft_lengths.append(0)
+        draft_lengths.extend(
+            draft_len
+            for draft_len in extra_capture_draft_lens(self._config.spec_config)
+            if draft_len not in draft_lengths
+        )
         return [(bs, draft_len) for bs in cuda_graph_batch_sizes for draft_len in draft_lengths]
 
     def run_cuda_graph_warmup(

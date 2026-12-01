@@ -1588,6 +1588,25 @@ class GenerationExecutorProxy(GenerationExecutor):
             logger.debug(f"Error fetching engine config via RPC: {e}")
             return {}
 
+    def set_draft_len_override(self, draft_len: Optional[int]) -> None:
+        """Set or clear the draft length every rank decodes with, via RPC."""
+        if self.rpc_client is None:
+            raise NotImplementedError(
+                "set_draft_len_override needs the worker RPC channel")
+        self.rpc_client.set_draft_len_override(draft_len).remote(
+            need_response=True)
+
+    def get_cuda_graph_step_counts(self) -> dict:
+        """Get rank-0 generation-only step counts by CUDA graph use via RPC."""
+        if self.rpc_client is None:
+            return {}
+        try:
+            counts = self.rpc_client.get_cuda_graph_step_counts().remote()
+            return counts if isinstance(counts, dict) else {}
+        except RPCError as e:
+            logger.debug(f"Error fetching CUDA graph step counts via RPC: {e}")
+            return {}
+
     def aget_stats(self, timeout: float) -> IterationResult:
         """Get iteration statistics from the runtime via RPC (async).
 

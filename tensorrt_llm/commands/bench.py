@@ -4,6 +4,7 @@ from typing import Optional
 import click
 
 from tensorrt_llm.bench.benchmark.low_latency import latency_command
+from tensorrt_llm.bench.benchmark.sweep import sweep_command
 from tensorrt_llm.bench.benchmark.throughput import throughput_command
 from tensorrt_llm.bench.benchmark.visual_gen import visual_gen_command
 from tensorrt_llm.bench.dataclasses.general import BenchmarkEnvironment
@@ -96,6 +97,7 @@ def main(
 
 
 main.add_command(throughput_command)
+main.add_command(sweep_command)
 main.add_command(latency_command)
 main.add_command(prepare_dataset)
 main.add_command(visual_gen_command)

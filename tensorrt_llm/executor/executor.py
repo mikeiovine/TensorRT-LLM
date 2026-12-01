@@ -504,6 +504,22 @@ class GenerationExecutor(ABC):
         """Return resolved model and KV-cache dtype metadata from the runtime."""
         return {}
 
+    def set_draft_len_override(self, draft_len: Optional[int]) -> None:
+        """Set or clear the draft length the engine decodes with.
+
+        See ``PyExecutor.set_draft_len_override``.
+
+        Raises:
+            NotImplementedError: This executor type has no such override.
+        """
+        raise NotImplementedError(
+            f"set_draft_len_override is not supported on executor type "
+            f"{type(self).__name__}.")
+
+    def get_cuda_graph_step_counts(self) -> dict:
+        """Return rank-0 generation-only step counts by CUDA graph use."""
+        return {}
+
     @staticmethod
     def _create_ray_executor(
         worker_kwargs: Dict,

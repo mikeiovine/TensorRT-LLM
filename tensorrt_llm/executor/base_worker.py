@@ -1397,6 +1397,24 @@ class BaseWorker(GenerationExecutor):
             return
         stop_fn()
 
+    def set_draft_len_override(self, draft_len: Optional[int]) -> None:
+        """Forward a draft length override to the underlying PyExecutor engine.
+
+        Raises:
+            NotImplementedError: The engine has no draft length override.
+        """
+        set_fn = getattr(self.engine, "set_draft_len_override", None)
+        if set_fn is None:
+            raise NotImplementedError(
+                "set_draft_len_override requires the PyTorch PyExecutor "
+                "backend.")
+        set_fn(draft_len)
+
+    def get_cuda_graph_step_counts(self) -> dict:
+        """Return rank-local generation-only step counts by CUDA graph use."""
+        get_fn = getattr(self.engine, "get_cuda_graph_step_counts", None)
+        return {} if get_fn is None else get_fn()
+
     @staticmethod
     def _stats_serializer(stats) -> str:
         """Serialize named stats records, legacy tuples, or tagged per-rank rows."""

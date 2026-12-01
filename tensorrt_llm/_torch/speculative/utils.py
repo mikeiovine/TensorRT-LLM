@@ -1077,6 +1077,32 @@ def get_static_draft_len(spec_config: Optional["DecodingBaseConfig"]) -> int:
     return spec_config.tokens_per_gen_step - 1
 
 
+def draft_len_override_blockers(
+        spec_config: Optional["DecodingBaseConfig"]) -> list[str]:
+    """Reasons this configuration cannot switch draft length on a running engine.
+
+    ``PyExecutor.set_draft_len_override`` shortens the draft buffers the way a
+    ``draft_len_schedule`` entry does. Only the MTP and EAGLE3 one-model
+    workers are covered: other modes and tree decoding verify a fixed number of
+    tokens or choose it themselves.
+
+    Returns:
+        The reasons; empty when the draft length may be overridden.
+    """
+    if spec_config is None:
+        return ["speculative decoding is off"]
+    mode = spec_config.spec_dec_mode
+    blockers = {
+        f"{mode.name} is not MTP or EAGLE3 one-model decoding":
+        not (mode.is_mtp_one_model() or mode.is_eagle3_one_model()),
+        "tree decoding verifies a fixed number of tokens":
+        not spec_config.is_linear_tree,
+        "draft_len_schedule is set":
+        spec_config.draft_len_schedule is not None,
+    }
+    return [reason for reason, active in blockers.items() if active]
+
+
 def resolve_draft_len(spec_config: Optional["DecodingBaseConfig"],
                       scheduled_batch: "ScheduledRequests",
                       *,

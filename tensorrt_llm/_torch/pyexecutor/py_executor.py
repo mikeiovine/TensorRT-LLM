@@ -101,7 +101,8 @@ from ..moe.fused_moe.moe_warmup_placement import \
 from ..speculative.drafter import Drafter
 from ..speculative.spec_sampler_base import SpecSampler
 from ..speculative.speculation_gate import SpeculationGate
-from ..speculative.utils import get_static_draft_len, update_draft_len
+from ..speculative.utils import (draft_len_override_blockers,
+                                 get_static_draft_len, update_draft_len)
 from .adp_iter_stats import ADPIterStatsBuffer
 from .benchmark_request_stages import (BenchmarkRequestStage,
                                        parse_benchmark_request_stages)
@@ -1190,6 +1191,9 @@ class PyExecutor:
         # Rolling true acceptance-rate tracking for permanent speculation
         # disable.
         self.speculation_permanently_disabled = False
+        # Draft length every decode step runs with instead of the configured
+        # one; None follows the configuration. See set_draft_len_override.
+        self._draft_len_override: Optional[int] = None
         self.speculation_gate = None
         spec_config = self.model_engine.spec_config
         if spec_config is not None:
@@ -3483,6 +3487,70 @@ class PyExecutor:
             start_step=start_step,
             activities=activities,
         )
+
+    def set_draft_len_override(self, draft_len: Optional[int]) -> None:
+        """Decode with ``draft_len`` draft tokens per step on every rank.
+
+        The override applies to the requests submitted after this call and
+        stays until it is replaced or cleared. It pads or truncates the draft
+        buffers like a ``draft_len_schedule`` entry would, so it needs a
+        speculative decoding mode with dynamic draft length support. With CUDA
+        graphs, the decode graphs of that draft length must have been captured
+        at startup (``TLLM_CUDA_GRAPH_EXTRA_DRAFT_LENS``).
+
+        Args:
+            draft_len: Draft tokens per decode step, between 0 and the
+                configured draft length; the configured length or None clears
+                the override.
+
+        Raises:
+            ValueError: The engine cannot decode with ``draft_len``.
+            RuntimeError: This rank cannot enqueue control items.
+        """
+        if draft_len is not None:
+            draft_len = self._validate_draft_len_override(draft_len)
+        if not self.executor_request_queue.can_enqueue_control_request():
+            raise RuntimeError(
+                "The draft length override must be set on rank 0 of a running "
+                "executor")
+        self.executor_request_queue.enqueue_draft_len_override_request(
+            draft_len)
+
+    def _validate_draft_len_override(self, draft_len: int) -> Optional[int]:
+        """Return the override to broadcast; None for the configured length."""
+        spec_config = self.model_engine.spec_config
+        blocked = draft_len_override_blockers(spec_config)
+        # Both size their state for the configured draft length alone.
+        if self.draft_kv_cache_manager is not None:
+            blocked.append("the draft model has a KV cache of its own")
+        if isinstance(self.kv_cache_manager, BaseMambaCacheManager):
+            blocked.append("the model keeps recurrent state")
+        if blocked:
+            raise ValueError("The draft length cannot be overridden: " +
+                             "; ".join(blocked))
+        static_draft_len = get_static_draft_len(spec_config)
+        if not 0 <= draft_len <= static_draft_len:
+            raise ValueError(
+                f"draft_len={draft_len} is outside [0, {static_draft_len}], "
+                "the range this engine was built for")
+        if draft_len == static_draft_len:
+            return None
+        runner = self.model_engine.cuda_graph_runner
+        if runner is not None and runner.enabled:
+            captured = sorted({key.draft_len for key in runner.graphs})
+            if draft_len not in captured:
+                raise ValueError(
+                    f"No decode CUDA graph was captured for draft_len="
+                    f"{draft_len} (captured: {captured}); list it in "
+                    "TLLM_CUDA_GRAPH_EXTRA_DRAFT_LENS before the engine starts")
+        return draft_len
+
+    def get_cuda_graph_step_counts(self) -> Dict[str, int]:
+        """Return this rank's generation-only step counts by CUDA graph use."""
+        runner = self.model_engine.cuda_graph_runner
+        if runner is None:
+            return {"replayed": 0, "eager": 0}
+        return dict(runner.generation_step_counts)
 
     def stop_profile(self) -> None:
         """Schedule the in-progress runtime profiling to stop on the
@@ -5789,6 +5857,7 @@ class PyExecutor:
             self.runtime_draft_len = update_draft_len(
                 self.model_engine,
                 scheduled_batch,
+                draft_len=self._draft_len_override,
                 speculation_permanently_disabled=self.
                 speculation_permanently_disabled)
             return
@@ -10589,6 +10658,8 @@ class PyExecutor:
                 self._apply_profile_stop_config()
             elif req_item.is_benchmark_stage_vote_request:
                 self._benchmark_stage_vote_pending = True
+            elif req_item.is_draft_len_override_request:
+                self._draft_len_override = req_item.draft_len_override
             else:
                 accepted_new_requests.append(req_item)
 

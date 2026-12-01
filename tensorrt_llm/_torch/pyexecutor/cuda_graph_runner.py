@@ -347,6 +347,11 @@ class CUDAGraphRunner:
         # The graph every attention-DP rank agreed to replay this step, or None.
         self._adp_replay_key: Optional[KeyType] = None
         self.dynamic_draft_len_mapping = config.dynamic_draft_len_mapping
+        # Generation-only steps so far, by whether a graph was selected.
+        self.generation_step_counts: Dict[str, int] = {
+            "replayed": 0,
+            "eager": 0
+        }
 
         self.shared_static_tensors: Dict[str, torch.Tensor] = {}
         self.forward_scratch_buffers = Buffers()
@@ -1179,6 +1184,10 @@ class CUDAGraphRunner:
         else:
             graph_spec_metadata = None
         return graph_attn_metadata, graph_spec_metadata, key
+
+    def record_generation_step(self, replayed: bool) -> None:
+        """Count one generation-only step as run by a graph or eagerly."""
+        self.generation_step_counts["replayed" if replayed else "eager"] += 1
 
     def take_agreed_replay_key(self, attn_metadata: Any) -> Optional[KeyType]:
         """The uniform graph all attention-DP ranks agreed to replay this step,
