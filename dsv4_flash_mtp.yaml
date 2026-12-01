@@ -1,0 +1,21 @@
+# DeepSeek-V4-Flash, MTP, 8 GPUs. Adapted from examples/configs/curated/deepseek-v4-pro-latency.yaml.
+# max_batch_size and cuda_graph_config.batch_sizes are left out: the sweep sets them per engine.
+tensor_parallel_size: 8
+moe_expert_parallel_size: 8
+pipeline_parallel_size: 1
+enable_attention_dp: false
+max_num_tokens: 8448
+kv_cache_config:
+  dtype: fp8
+  tokens_per_block: 128
+  free_gpu_memory_fraction: 0.9
+  enable_block_reuse: false
+moe_config:
+  backend: TRTLLM
+  use_low_precision_moe_combine: true
+cuda_graph_config:
+  enable_padding: true
+  sampling_variants: [greedy]
+speculative_config:
+  decoding_type: MTP
+  max_draft_len: 3

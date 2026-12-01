@@ -3520,9 +3520,7 @@ class PyExecutor:
         """Return the override to broadcast; None for the configured length."""
         spec_config = self.model_engine.spec_config
         blocked = draft_len_override_blockers(spec_config)
-        # Both size their state for the configured draft length alone.
-        if self.draft_kv_cache_manager is not None:
-            blocked.append("the draft model has a KV cache of its own")
+        # Its padding dummies are sized for the configured draft length alone.
         if isinstance(self.kv_cache_manager, BaseMambaCacheManager):
             blocked.append("the model keeps recurrent state")
         if blocked:

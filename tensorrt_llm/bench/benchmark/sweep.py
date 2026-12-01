@@ -373,6 +373,7 @@ def sweep_command(
     max_eager_fraction: float,
 ) -> None:
     """Measure several concurrencies and draft lengths per engine load."""
+    sweep_start = time.monotonic()
     try:
         sweep = SweepConfig.from_yaml(sweep_config)
         engine_llm_args = {engine.id: load_engine_llm_args(engine) for engine in sweep.engines}
@@ -433,6 +434,7 @@ def sweep_command(
     }
 
     def save() -> None:
+        report["total_wall_seconds"] = time.monotonic() - sweep_start
         _write_report(report_json, report)
 
     save()

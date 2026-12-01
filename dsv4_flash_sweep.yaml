@@ -1,0 +1,11 @@
+# 12 points on one engine load: 4 concurrencies x 3 draft lengths.
+dataset: dsv4_1k1k.jsonl
+duration: 120
+warmup: 2
+streaming: true
+engines:
+  - id: mtp
+    config: dsv4_flash_mtp.yaml
+    concurrency: [1, 4, 16, 64]
+    draft_len: [3, 2, 1]
+    max_num_tokens: 8448
